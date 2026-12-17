@@ -62,12 +62,6 @@ function selectButton(group, selected) {
   group.forEach(button => button.setAttribute("aria-pressed", String(button === selected)));
 }
 
-const views = all(".switch button");
-views.forEach(button => button.addEventListener("click", () => {
-  selectButton(views, button);
-  get(".stage").classList.toggle("wired", button.dataset.view === "wire");
-}));
-
 // Leave the original images linked even when scripting is unavailable.
 const projects = all(".project");
 const filters = all(".filters button");
@@ -176,3 +170,153 @@ copy.addEventListener("click", async () => {
 
 document.documentElement.classList.add("js");
 showProjects(false);
+
+// Each image uses the same studio lighting and camera rig. Load both ends
+// first, then fill the largest gaps so a slow connection still gets motion.
+function setupEngine() {
+  const hero = get("#hero");
+  const scene = get(".scene");
+  const stage = get(".stage");
+  let motor = get("#motor");
+  const slider = get("#assembly");
+  const phase = get("#phase");
+  const toggle = get("#toggle-engine");
+  const cue = toggle.querySelector("span");
+  const last = Number(slider.max);
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  const saving = navigator.connection?.saveData;
+  const compact = matchMedia("(max-width: 760px)").matches || navigator.deviceMemory <= 2;
+  const frames = new Map([[0, motor]]);
+  let manual, start, distance, visible, requested, display = 0, goal = 0, position = 0;
+  let jobs = [], running = 0;
+
+  function paint() {
+    const desired = Math.round(position);
+    let nearest = desired;
+    for (let i = 0; i <= last; i++) {
+      if (frames.has(desired - i)) { nearest = desired - i; break; }
+      if (frames.has(desired + i)) { nearest = desired + i; break; }
+    }
+    if (display === nearest) return;
+    display = nearest;
+    const t = display / last;
+    // Reuse the decoded element. Changing src would cause some browsers to
+    // revalidate the image when the visitor reverses the scroll direction.
+    const next = frames.get(display);
+    motor.replaceWith(next);
+    motor = next;
+    stage.style.setProperty("--t", t);
+    const pass = Math.sin(t * Math.PI) ** 2;
+    stage.style.setProperty("--pass", pass);
+    stage.style.setProperty("--veil", Math.min(1, pass * 1.75));
+    stage.style.setProperty("--details", Math.max(0, (t - .9) * 10));
+  }
+
+  function fill() {
+    while (running < 4 && visible && jobs.length) {
+      const index = jobs.shift();
+      if (frames.has(index)) continue;
+      running++;
+      const image = new Image();
+      image.decoding = "async";
+      image.src = "assets/v12/" + String(index).padStart(2, "0") + ".webp";
+      image.decode().then(() => {
+        image.id = "motor";
+        image.alt = motor.alt;
+        frames.set(index, image);
+        paint();
+      }).catch(() => {
+        // Keep the nearest successful frame available on spotty connections.
+      }).finally(() => { running--; fill(); });
+    }
+  }
+
+  function makeQueue() {
+    jobs = [last];
+    if (!manual) {
+      for (const stride of [40,20,10,5,2,1]) {
+        if (compact && (stride === 1 || stride === 5)) continue;
+        for (let i = stride; i < last; i += stride) {
+          if (!jobs.includes(i)) jobs.push(i);
+        }
+      }
+    }
+    fill();
+  }
+  const observer = new IntersectionObserver(entries => {
+    visible = entries[0].isIntersecting;
+    if (visible) fill();
+  });
+  observer.observe(scene);
+
+  let lastTick = 0;
+  function animate(now) {
+    const step = 1 - Math.exp(-Math.max(8, Math.min(50, now - lastTick)) / 72);
+    lastTick = now;
+    position += (goal - position) * step;
+    if (Math.abs(goal - position) < .08) position = goal;
+    paint();
+    requested = position !== goal ? requestAnimationFrame(animate) : null;
+  }
+  function update(next, immediate = false) {
+    goal = Math.max(0, Math.min(last, next));
+    const value = Math.round(goal);
+    if (slider.valueAsNumber !== value) slider.value = value;
+    slider.style.setProperty("--fill", (goal / last * 100) + "%");
+    const label = value === last ? "Exploded" : value === 0 ? "Assembled" : Math.round(value / last * 100) + "% open";
+    if (phase.textContent !== label) {
+      phase.textContent = label;
+      slider.setAttribute("aria-valuetext", label);
+    }
+    const reverse = goal > last * .8;
+    const action = reverse ? "Reassemble" : manual ? "Show exploded view" : "Scroll to disassemble";
+    if (cue.textContent !== action) cue.textContent = action;
+    toggle.classList.toggle("reverse", reverse);
+    if (manual || immediate) {
+      position = goal;
+      paint();
+    } else if (!requested && position !== goal) {
+      requested = requestAnimationFrame(animate);
+    }
+  }
+  function follow() {
+    if (manual) return;
+    const progress = Math.max(0, Math.min(1, (scrollY - start) / distance));
+    if (progress * last !== goal) update(progress * last);
+  }
+  function measure() {
+    // On a short screen the introduction can scroll away before pinning.
+    const pin = Math.min(header.offsetHeight, innerHeight - scene.offsetHeight);
+    scene.style.top = pin + "px";
+    start = hero.offsetTop - pin;
+    distance = Math.max(1, hero.offsetHeight - scene.offsetHeight);
+    follow();
+  }
+  function configure() {
+    manual = reduced.matches || saving;
+    hero.classList.toggle("manual", Boolean(manual));
+    slider.step = manual ? last : 1;
+    update(0, true);
+    measure();
+    makeQueue();
+  }
+  function seek(index, instant) {
+    if (!manual) {
+      // Match the native scroll position when a visitor drags the control.
+      const root = document.documentElement;
+      if (instant) root.style.scrollBehavior = "auto";
+      window.scrollTo({top: start + distance * index / last, behavior:instant ? "auto" : "smooth"});
+      if (instant) root.style.removeProperty("scroll-behavior");
+    }
+    if (instant || manual) update(index, true);
+  }
+  slider.addEventListener("input", () => seek(slider.valueAsNumber, true));
+  toggle.addEventListener("click", () => seek(goal > last * .8 ? 0 : last, false));
+  window.addEventListener("scroll", follow, {passive:true});
+  window.addEventListener("resize", measure);
+  window.addEventListener("pageshow", measure);
+  reduced.addEventListener("change", configure);
+  new ResizeObserver(measure).observe(scene);
+  configure();
+}
+setupEngine();
